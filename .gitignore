@@ -1,0 +1,10 @@
+dataset/
+qrcodes/
+backgrounds/
+failed_images/
+scanned_images/
+*.zip
+
+*.db
+.DS_Store
+Thumbs.db
