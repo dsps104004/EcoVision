@@ -70,13 +70,13 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 
     std::string_view packet(reinterpret_cast<const char*>(rawData), dataLen);
 
-    // 1. 優先檢查是否為 Python 的批次收包確認訊號
+    // 優先檢查是否為 Python 的批次收包確認訊號
     if (packet == "ACK") {
       chunkAckReceived = true;
       return;
     }
 
-    // 2. 原有的指令處理
+    // 原有的指令處理
     if (packet.rfind("AT+", 0) != 0) {
       if (packet.find("CMD+QR:OK") != std::string::npos || 
           packet.find("CMD+QR:FAIL") != std::string::npos) {
@@ -128,13 +128,13 @@ static UINT tjpgd_crop_output_func(JDEC* decoder, void* bitmap, JRECT* rect) {
 }
 
 // ============================================================================
-// 修正：手動注入 ESP32 影像格式定義，免安裝相機驅動庫
+// 手動注入 ESP32 影像格式定義，免安裝相機驅動庫
 // ============================================================================
 typedef enum {
     PIXFORMAT_RGB565,    // 2BPP/RGB565
     PIXFORMAT_YUV422,    // 2BPP/YUV422
     PIXFORMAT_YUV420,    // 1.5BPP/YUV420
-    PIXFORMAT_GRAYSCALE, // 1BPP/GRAYSCALE (🎯 我們要用的灰階格式，數值為 3)
+    PIXFORMAT_GRAYSCALE, // 1BPP/GRAYSCALE
     PIXFORMAT_JPEG,      // JPEG/COMPRESSED
     PIXFORMAT_RGB888,    // 3BPP/RGB888
     PIXFORMAT_RAW,       // RAW
@@ -155,14 +155,14 @@ void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
   size_t workBufferSize = 6144; 
   void* workBuffer = heap_caps_malloc(workBufferSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (workBuffer == NULL) {
-    sending = false; // 👈 修正：離開前務必重置狀態
+    sending = false;
     return;
   }
 
   CropDecoderContext ctx = { jpegData, jpegSize, 0, croppedCanvasBuffer, 0, 0, box };
   if (jd_prepare(&decoder, tjpgd_crop_input_func, workBuffer, workBufferSize, &ctx) != JDR_OK) {
     heap_caps_free(workBuffer); 
-    sending = false; // 👈 修正
+    sending = false;
     return;
   }
   
@@ -174,7 +174,7 @@ void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
   memset(croppedCanvasBuffer, 255, ctx.cropTarget.w * ctx.cropTarget.h);
   if (jd_decomp(&decoder, tjpgd_crop_output_func, 0) != JDR_OK) { 
     heap_caps_free(workBuffer); 
-    sending = false; // 👈 修正
+    sending = false;
     return; 
   }
   heap_caps_free(workBuffer);
@@ -260,7 +260,7 @@ void ImageProcessorTask(void *pvParameters) {
       CropBox localBox;
       localBox.isValid = false;
       
-      // 🎯 修正 1：改為精準搜尋小寫複數的 "\"boxes\"" 特徵字
+      // 精準搜尋小寫複數的 "\"boxes\"" 特徵字
       char* boxesFind = strstr(rxStreamBuffer, "\"boxes\"");
       if (boxesFind != nullptr) {
         // 尋找陣列開頭，相容 [[ 巢狀括號
@@ -280,7 +280,7 @@ void ImageProcessorTask(void *pvParameters) {
             int target_w = tw + (PADDING * 2);
             int target_h = th + (PADDING * 2);
 
-            // 🎯 【關鍵修正：二進位位元組對齊機制】
+            // 二進位位元組對齊機制
             // 強制讓寬度與高度轉換為 4 的倍數，防止 fmt2jpg 壓縮時發生跨距錯位(Stride Mismatch)
             target_w = (target_w + 3) & ~3; 
             target_h = (target_h + 3) & ~3;
@@ -456,7 +456,7 @@ void setup() {
   advData.setCompleteServices(NimBLEUUID(SERVICE_UUID));
   pAdvertising->setAdvertisementData(advData);
 
-  // 4. 啟動廣播
+  // 啟動廣播
   NimBLEDevice::startAdvertising();
   Serial.println("藍牙廣播已啟動，等待連線...");
 
