@@ -1,0 +1,40 @@
+#include <Arduino.h>
+
+// 強制指定硬體序列埠 1
+HardwareSerial visionAISerial(1); 
+
+#define VISION_AI_TX 43
+#define VISION_AI_RX 44
+
+void setup() {
+    // 1. 開啟與電腦端的高速序列埠 (921600)
+    Serial.begin(921600); 
+    while (!Serial) delay(10);
+    
+    // 2. 開啟與 Vision AI 鏡頭的高速序列埠 (921600)
+    visionAISerial.begin(921600, SERIAL_8N1, VISION_AI_RX, VISION_AI_TX);
+    
+    visionAISerial.setRxBufferSize(32768);
+    Serial.setRxBufferSize(32768);
+    
+    // 清空殘留雜訊
+    while(visionAISerial.available()) visionAISerial.read();
+    while(Serial.available()) Serial.read();
+}
+
+void loop() {
+    if (visionAISerial.available() > 0) {
+        size_t len = visionAISerial.available();
+        if (len > 512) len = 512; // 適度分塊讀取
+        uint8_t buffer[512];
+        visionAISerial.readBytes(buffer, len);
+        Serial.write(buffer, len);
+    }
+    if (Serial.available() > 0) {
+        size_t len = Serial.available();
+        if (len > 128) len = 128;
+        uint8_t buffer[128];
+        Serial.readBytes(buffer, len);
+        visionAISerial.write(buffer, len);
+    }
+}
