@@ -32,7 +32,10 @@ uint8_t* croppedCanvasBuffer = nullptr;       // 存放智慧裁剪出的二維�
 size_t globalImageSize = 0;
 volatile bool isDataReadyForTask = false;
 
-size_t rxWriteIndex = 0; unsigned long lastReceiveTime = 0, lastTime = 0; bool isCollecting = false;
+size_t rxWriteIndex = 0;
+unsigned long lastReceiveTime = 0, lastTime = 0;
+bool isCollecting = false;
+volatile size_t currentChunkSize = 20; // 預設 BLE 單包有效負載為 20 bytes
 
 volatile bool chunkAckReceived = false;
 
@@ -48,39 +51,50 @@ struct SpiRamAllocator : ArduinoJson::Allocator {
   void* ptr_reallocate(void* ptr, size_t new_size) { return heap_caps_realloc(ptr, new_size, MALLOC_CAP_SPIRAM); }
 };
 
-void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box);
 class ServerCallbacks : public NimBLEServerCallbacks {
+
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     deviceConnected = true;
     Serial.println("➔ [藍牙] 裝置已連線");
     pServer->updateConnParams(connInfo.getConnHandle(), 6, 12, 0, 400);
   }
+
+  void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
+    currentChunkSize = (MTU > 23) ? (MTU - 3) : 20; 
+    Serial.printf("➔ [藍牙] MTU 更新為: %d, 單包上限: %d\n", MTU, MTU - 3);
+  }
+
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     deviceConnected = false;
-    Serial.println("➔ [藍牙] 裝置已斷線，重新廣播中...");
+    currentChunkSize = 20; // 重設單包上限
+    Serial.printf("➔ [藍牙] 裝置已斷線 (原因: %d)，重新廣播中...\n", reason);
     NimBLEDevice::startAdvertising();
   }
 };
 
 class RxCallbacks : public NimBLECharacteristicCallbacks {
+  // 5. 2.x 的 onWrite 必須加上 NimBLEConnInfo& connInfo 才能正確 override
   void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
-    const uint8_t* rawData = pChar->getValue().data();
-    size_t dataLen = pChar->getValue().length();
-    if (dataLen == 0 || rawData == nullptr) return;
+    // 6. getValue() 回傳 NimBLEAttValue，可直接轉為 std::string 或直接用 data()/length()
+    NimBLEAttValue val = pChar->getValue();
+    size_t dataLen = val.length();
+    if (dataLen == 0) return;
 
+    const uint8_t* rawData = val.data();
     std::string_view packet(reinterpret_cast<const char*>(rawData), dataLen);
 
-    // 優先檢查是否為 Python 的批次收包確認訊號
     if (packet == "ACK") {
       chunkAckReceived = true;
       return;
     }
 
-    // 原有的指令處理
     if (packet.rfind("AT+", 0) != 0) {
-      if (packet.find("CMD+QR:OK") != std::string::npos || 
-          packet.find("CMD+QR:FAIL") != std::string::npos) {
-        lastTime = millis() - 5000;
+      if (packet.find("CMD+QR:OK") != std::string::npos) {
+        sending = false;
+        lastTime = millis() + 5000 - 100;
+      }
+      if (packet.find("CMD+QR:FAIL") != std::string::npos) {
+        sending = false;
       }
       return;
     }
@@ -148,8 +162,6 @@ extern "C" {
 
 void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
   if (jpegData == NULL || jpegSize == 0 || !box.isValid) return;
-  
-  sending = true; // 標記開始處理
 
   JDEC decoder; 
   size_t workBufferSize = 6144; 
@@ -189,7 +201,7 @@ void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
   if (success && outJpgBuf != nullptr && outJpgLen > 0) {
     if (deviceConnected && pImgChar != nullptr) {
       size_t offset = 0; 
-      const size_t chunkSize = 240; 
+      size_t chunkSize = currentChunkSize; // 使用動態協商的 MTU 大小
       int packetCounter = 0;
       
       uint8_t bleHeader[6];
@@ -210,25 +222,21 @@ void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
         }
 
         pImgChar->setValue(outJpgBuf + offset, takeLen);
-        if (!pImgChar->notify()) {
-          delay(20);
-          continue;
-        }
+        pImgChar->notify(); // 1.4.3 版為 void 回傳，直接發送
         
         offset += takeLen;
         packetCounter++;
 
-        // 如果達到 8 包（約 1.9KB）或已經發完最後一包，就等待 Python 確認收到
         if (needAck) {
           unsigned long waitStart = millis();
-          while (!chunkAckReceived && deviceConnected && (millis() - waitStart < 300)) {
-            delay(2); // 等待 Python 回傳 "ACK"，最多等 1 秒防死鎖
+          while (!chunkAckReceived && deviceConnected && (millis() - waitStart < 150)) {
+            delay(2);
           }
           if (!chunkAckReceived) {
             Serial.println("⚠️ 單批 ACK 逾時，強制繼續傳送下一批");
           }
         } else {
-          delay(8); // 同批次內的封包只需極短間隔
+          delay(5); // 縮小同批次內的封包間隔以提升速度
         }
       }
 
@@ -244,7 +252,6 @@ void processQRCode(const uint8_t* jpegData, size_t jpegSize, CropBox box) {
   if (outJpgBuf != nullptr) {
     free(outJpgBuf);
   }
-  sending = false;
 }
 
 void ImageProcessorTask(void *pvParameters) {
@@ -273,7 +280,7 @@ void ImageProcessorTask(void *pvParameters) {
           int cx = 0, cy = 0, tw = 0, th = 0, score = 0, tid = 0;
           if (sscanf(pBox, "%d,%d,%d,%d,%d,%d", &cx, &cy, &tw, &th, &score, &tid) >= 4) {
             
-            const int PADDING = 30; 
+            const int PADDING = 15; 
 
             int target_x = cx - (tw / 2) - PADDING;
             int target_y = cy - (th / 2) - PADDING;
@@ -445,19 +452,25 @@ void setup() {
   
   NimBLECharacteristic* pRxChar = pService->createCharacteristic(CHAR_UUID_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   pRxChar->setCallbacks(new RxCallbacks());
-  pService->start();
+
+  // pService->start(); // 2.x 版可省略此行，pServer->start() 會自動啟動所有服務
 
   NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
-  pAdvertising->setName("XIAO-ESP32-S3");
-  pAdvertising->addServiceUUID(SERVICE_UUID);
-
+  
+  // 設定主廣播封包（放入服務 UUID 與 Flags）
   NimBLEAdvertisementData advData;
-  advData.setName("XIAO-ESP32-S3");
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   advData.setCompleteServices(NimBLEUUID(SERVICE_UUID));
   pAdvertising->setAdvertisementData(advData);
 
-  // 啟動廣播
-  NimBLEDevice::startAdvertising();
+  // 設定掃描回應封包（放入裝置名稱，避免超過 31 bytes 上限）
+  NimBLEAdvertisementData scanRespData;
+  scanRespData.setName("XIAO-ESP32-S3");
+  pAdvertising->setScanResponseData(scanRespData);
+
+  // 啟動 Server 並開始無限期廣播
+  pServer->start();
+  pAdvertising->start();
   Serial.println("藍牙廣播已啟動，等待連線...");
 
   do {
@@ -472,6 +485,7 @@ void setup() {
   xTaskCreatePinnedToCore(ImageProcessorTask, "ImageProcessorTask", 65536, NULL, 1, NULL, 1);
 
   Serial.println("系統就緒！");
+  lastTime = millis();
 }
 
 void loop() {
@@ -494,9 +508,12 @@ void loop() {
     }
   }
 
-  if (sending || isDataReadyForTask) {
+  if (isDataReadyForTask) {
     lastTime = millis();
-  } else if (millis() - lastTime > 200) {
+  } else if (sending){
+    if (millis() - lastTime > 10000)sending = false;
+  } else if (millis() - lastTime > 100) {
+    sending = true;
     visionAISerial.print("AT+INVOKE=1,1,0\r\n");
     lastTime = millis();
   }
