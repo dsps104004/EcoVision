@@ -117,7 +117,48 @@ class QRDecoderEngine {
     }
 
     static yieldThread() {
-        return new Promise(resolve => setTimeout(resolve, 15));
+        return new Promise(resolve => setTimeout(resolve, 10));
+    }
+
+    // 雙引擎解碼：同時使用 ZXing (與 Python zxing-cpp 同源) 與 jsQR
+    static tryDualDecoders(canvas) {
+        // 引擎 1：jsQR
+        if (typeof jsQR === "function") {
+            const ctx = canvas.getContext("2d");
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(imgData.data, imgData.width, imgData.height);
+            if (code && code.data) return code.data;
+        }
+
+        // 引擎 2：ZXing (容錯率極高，專治低解析與變形)
+        if (typeof ZXing !== "undefined") {
+            try {
+                const luminanceSource = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+                const binaryBitmap = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(luminanceSource));
+                const reader = new ZXing.MultiFormatReader();
+                const result = reader.decode(binaryBitmap);
+                if (result && result.getText()) return result.getText();
+            } catch (e) {
+                // ZXing 未偵測到時會拋出 NotFoundException，屬正常現象
+            }
+        }
+        return null;
+    }
+
+    // 建立帶白邊的畫布 (解決 Quiet Zone 不足問題)
+    static createPaddedCanvas(source, scale = 1.0, pad = 24) {
+        const w = Math.round(source.width * scale);
+        const h = Math.round(source.height * scale);
+        const canvas = document.createElement("canvas");
+        canvas.width = w + pad * 2;
+        canvas.height = h + pad * 2;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(source, pad, pad, w, h);
+        return canvas;
     }
 
     static async decodeBytes(uint8Array) {
@@ -141,61 +182,54 @@ class QRDecoderEngine {
         }
 
         try {
-            // 第 1 關：原圖直解
-            const canvas1 = document.createElement("canvas");
-            canvas1.width = img.width;
-            canvas1.height = img.height;
-            const ctx1 = canvas1.getContext("2d");
-            ctx1.drawImage(img, 0, 0);
-            let imgData = ctx1.getImageData(0, 0, canvas1.width, canvas1.height);
-            let code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: "dontInvert" });
-            if (code && code.data) {
-                await this.saveSuccess(scanTime, code.data, "原圖", blob);
+            // 第 1 關：原圖 + 自動補白邊 雙引擎直解
+            const canvas1 = this.createPaddedCanvas(img, 1.0, 24);
+            let res = this.tryDualDecoders(canvas1);
+            if (res) {
+                await this.saveSuccess(scanTime, res, "原圖(雙引擎)", blob);
                 return true;
             }
 
             await this.yieldThread();
 
-            // 第 2 關：適度放大（限制最大邊不超過 960px 避免瀏覽器卡頓）+ 銳化
+            // 第 2 關：對比度自動拉伸 + 2.5倍放大 + 銳化
             const maxDim = Math.max(img.width, img.height);
-            const scale = maxDim < 400 ? 2.5 : (maxDim < 600 ? 1.8 : 1.0);
-            const canvas2 = document.createElement("canvas");
-            canvas2.width = Math.round(img.width * scale);
-            canvas2.height = Math.round(img.height * scale);
+            const scale = maxDim < 400 ? 2.5 : 1.5;
+            const canvas2 = this.createPaddedCanvas(img, scale, 30);
             const ctx2 = canvas2.getContext("2d");
-            ctx2.imageSmoothingEnabled = true;
-            ctx2.imageSmoothingQuality = "high";
-            ctx2.drawImage(img, 0, 0, canvas2.width, canvas2.height);
+            let stretched = this.applyContrastStretch(ctx2.getImageData(0, 0, canvas2.width, canvas2.height));
+            let sharpened = this.applySharpen(stretched);
+            ctx2.putImageData(sharpened, 0, 0);
 
-            let enlargedData = ctx2.getImageData(0, 0, canvas2.width, canvas2.height);
-            let sharpened = this.applySharpen(enlargedData);
-            code = jsQR(sharpened.data, sharpened.width, sharpened.height, { inversionAttempts: "dontInvert" });
-            if (code && code.data) {
-                await this.saveSuccess(scanTime, code.data, "放大+銳化", blob);
+            res = this.tryDualDecoders(canvas2);
+            if (res) {
+                await this.saveSuccess(scanTime, res, "對比拉伸+銳化", blob);
                 return true;
             }
 
             await this.yieldThread();
 
-            // 第 3 關：Otsu 大津法全域自動二值化
+            // 第 3 關：Otsu 大津法全域二值化
             let otsuData = this.applyOtsuThreshold(sharpened);
-            code = jsQR(otsuData.data, otsuData.width, otsuData.height, { inversionAttempts: "dontInvert" });
-            if (code && code.data) {
-                await this.saveSuccess(scanTime, code.data, "Otsu二值化", blob);
+            ctx2.putImageData(otsuData, 0, 0);
+            res = this.tryDualDecoders(canvas2);
+            if (res) {
+                await this.saveSuccess(scanTime, res, "Otsu二值化", blob);
                 return true;
             }
 
             await this.yieldThread();
 
             // 第 4 關：自適應局部二值化
-            let adaptiveData = this.applyAdaptiveThreshold(sharpened, 31, 5);
-            code = jsQR(adaptiveData.data, adaptiveData.width, adaptiveData.height, { inversionAttempts: "dontInvert" });
-            if (code && code.data) {
-                await this.saveSuccess(scanTime, code.data, "自適應二值化", blob);
+            let adaptiveData = this.applyAdaptiveThreshold(sharpened, 35, 6);
+            ctx2.putImageData(adaptiveData, 0, 0);
+            res = this.tryDualDecoders(canvas2);
+            if (res) {
+                await this.saveSuccess(scanTime, res, "自適應二值化", blob);
                 return true;
             }
         } catch (err) {
-            console.error("解碼過程發生例外:", err);
+            console.error("解碼例外:", err);
         }
 
         await db.addRecord({
@@ -204,7 +238,6 @@ class QRDecoderEngine {
         });
         return false;
     }
-
 
     static async saveSuccess(scanTime, content, stage, blob) {
         await db.addRecord({
@@ -242,11 +275,27 @@ class QRDecoderEngine {
         return out;
     }
 
+    // 直方圖自動對比拉伸（將灰暗照片拉成純黑與純白）
+    static applyContrastStretch(imageData) {
+        const { width, height } = imageData;
+        const gray = this.toGrayscaleArray(imageData);
+        let min = 255, max = 0;
+        for (let i = 0; i < gray.length; i++) {
+            if (gray[i] < min) min = gray[i];
+            if (gray[i] > max) max = gray[i];
+        }
+        const range = (max - min) || 1;
+        const dst = new Uint8ClampedArray(gray.length);
+        for (let i = 0; i < gray.length; i++) {
+            dst[i] = Math.round(((gray[i] - min) / range) * 255);
+        }
+        return this.grayToImageData(dst, width, height);
+    }
+
     static applySharpen(imageData) {
         const { width, height } = imageData;
         const src = this.toGrayscaleArray(imageData);
         const dst = new Uint8ClampedArray(src.length);
-        // 3x3 銳化卷積核: [0, -1, 0, -1, 5, -1, 0, -1, 0]
         for (let y = 1; y < height - 1; y++) {
             for (let x = 1; x < width - 1; x++) {
                 const idx = y * width + x;
@@ -257,7 +306,37 @@ class QRDecoderEngine {
         return this.grayToImageData(dst, width, height);
     }
 
-    static applyAdaptiveThreshold(imageData, blockSize = 41, C = 5) {
+    static applyOtsuThreshold(imageData) {
+        const { width, height } = imageData;
+        const gray = this.toGrayscaleArray(imageData);
+        const hist = new Array(256).fill(0);
+        for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+
+        let total = gray.length, sum = 0;
+        for (let t = 0; t < 256; t++) sum += t * hist[t];
+
+        let sumB = 0, wB = 0, maxVar = 0, threshold = 128;
+        for (let t = 0; t < 256; t++) {
+            wB += hist[t];
+            if (wB === 0) continue;
+            const wF = total - wB;
+            if (wF === 0) break;
+            sumB += t * hist[t];
+            const mB = sumB / wB;
+            const mF = (sum - sumB) / wF;
+            const varBetween = wB * wF * (mB - mF) * (mB - mF);
+            if (varBetween > maxVar) {
+                maxVar = varBetween;
+                threshold = t;
+            }
+        }
+
+        const bin = new Uint8ClampedArray(gray.length);
+        for (let i = 0; i < gray.length; i++) bin[i] = gray[i] >= threshold ? 255 : 0;
+        return this.grayToImageData(bin, width, height);
+    }
+
+    static applyAdaptiveThreshold(imageData, blockSize = 35, C = 6) {
         const { width, height } = imageData;
         const gray = this.toGrayscaleArray(imageData);
         const integral = new Float64Array((width + 1) * (height + 1));
