@@ -288,9 +288,9 @@ async function connectBLE() {
     }
 
     try {
-        setBleStatus(`🔍 搜尋 ${BLE_CONFIG.DEVICE_NAME}...`, "text-amber-300");
+        setBleStatus("🔍 請在彈出視窗選擇 XIAO-ESP32-S3...", "text-amber-300");
         const device = await navigator.bluetooth.requestDevice({
-            filters: [{ name: BLE_CONFIG.DEVICE_NAME }],
+            filters: [{ namePrefix: "XIAO" }],
             optionalServices: [BLE_CONFIG.SERVICE_UUID]
         });
 
@@ -302,7 +302,7 @@ async function connectBLE() {
             appState.isReceiving = false;
         });
 
-        setBleStatus(`🔗 連線中 [${device.name}]...`, "text-sky-400");
+        setBleStatus("🔗 正在建立 GATT 連線...", "text-sky-400");
         const server = await device.gatt.connect();
         const service = await server.getPrimaryService(BLE_CONFIG.SERVICE_UUID);
 
@@ -312,10 +312,10 @@ async function connectBLE() {
         await appState.imgChar.startNotifications();
         appState.imgChar.addEventListener("characteristicvaluechanged", handleBleNotification);
 
-        setBleStatus(`💖 已連線 (${BLE_CONFIG.DEVICE_NAME})`, "text-emerald-400");
+        setBleStatus("💖 已連線 (" + device.name + ")", "text-emerald-400");
     } catch (err) {
-        console.error(err);
-        setBleStatus("⚪ 連線取消或失敗", "text-slate-400");
+        console.error("BLE 錯誤詳情:", err);
+        setBleStatus("❌ 失敗: " + err.message, "text-red-400");
     }
 }
 
