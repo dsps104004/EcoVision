@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP32-S3 智慧 QR Code 掃描與 Gemini AI 分析系統</title>
+    <script src="https://tailwindcss.com"></script>
+    <!-- 引入前端 QR Code 解碼庫 jsQR -->
+    <script src="https://jsdelivr.net"></script>
+    <style>
+        /* 自訂捲軸樣式 */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-800 h-screen flex flex-col overflow-hidden font-sans">
+
+    <!-- 1. 頂部導覽與控制列 -->
+    <header class="bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-md z-10">
+        <div class="flex items-center gap-3 flex-wrap">
+            <h1 class="font-bold text-base tracking-wide text-sky-400 flex items-center gap-1.5">
+                📡 ESP32-S3 QR 接收系統
+            </h1>
+
+            <!-- 藍牙連線按鈕與狀態 -->
+            <button id="btn-ble-connect" class="bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs px-3 py-1.5 rounded transition cursor-pointer flex items-center gap-1">
+                🔗 連線 XIAO-ESP32-S3
+            </button>
+            <span id="ble-status" class="bg-slate-800 border border-slate-700 text-amber-300 text-xs font-semibold px-3 py-1.5 rounded">
+                ⚪ 尚未連線藍牙
+            </span>
+        </div>
+
+        <!-- 搜尋與篩選 -->
+        <div class="flex items-center gap-2 flex-wrap text-xs">
+            <div class="flex items-center bg-slate-800 rounded px-2 py-1 border border-slate-700">
+                <span>🔍</span>
+                <input id="search-input" type="text" placeholder="搜尋內容、時間、摘要..." class="bg-transparent text-white px-2 py-0.5 focus:outline-none w-40">
+            </div>
+
+            <select id="filter-status" class="bg-slate-800 border border-slate-700 text-slate-200 rounded px-2 py-1.5 focus:outline-none">
+                <option value="ALL">全部狀態</option>
+                <option value="SUCCESS">✅ 僅成功</option>
+                <option value="FAILED">❌ 僅失敗</option>
+            </select>
+
+            <label class="flex items-center gap-1 bg-slate-800 border border-slate-700 px-2.5 py-1.5 rounded cursor-pointer select-none text-sky-300 font-semibold">
+                <input id="group-mode" type="checkbox" checked class="accent-sky-400">
+                📂 同內容堆疊
+            </label>
+        </div>
+
+        <!-- 右側功能按鈕 -->
+        <div class="flex items-center gap-2 text-xs">
+            <button id="btn-api-key" class="bg-purple-600 hover:bg-purple-700 px-3 py-1.5 rounded font-bold transition cursor-pointer">
+                🔑 設定 API Key
+            </button>
+            <button id="btn-export-csv" class="bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded font-bold transition cursor-pointer">
+                📊 匯出 CSV
+            </button>
+            <button id="btn-delete-selected" class="bg-red-600 hover:bg-red-700 px-3 py-1.5 rounded font-bold transition cursor-pointer">
+                🗑️ 刪除勾選
+            </button>
+        </div>
+    </header>
+
+    <!-- 2. 統計資訊列 -->
+    <div class="bg-slate-200 border-b border-slate-300 px-4 py-1.5 flex justify-between items-center text-xs font-semibold text-slate-700">
+        <div id="stats-bar">載入本地資料庫中...</div>
+        <div class="text-slate-500 hidden md:block">
+            ✨ 支援純靜態 GitHub Pages 託管｜資料與圖片安全儲存於瀏覽器本地 IndexedDB
+        </div>
+    </div>
+
+    <!-- 3. 主工作區 -->
+    <main class="flex-1 flex flex-col lg:flex-row gap-4 p-4 overflow-hidden">
+        
+        <!-- 左側：掃描紀錄表格 -->
+        <section class="flex-1 bg-white rounded-lg shadow border border-slate-200 flex flex-col overflow-hidden">
+            <div class="overflow-auto flex-1">
+                <table class="w-full text-left border-collapse text-xs">
+                    <thead class="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0 z-10">
+                        <tr>
+                            <th class="p-2.5 w-8 text-center">
+                                <input id="select-all-checkbox" type="checkbox" title="全選">
+                            </th>
+                            <th class="p-2.5 w-14 cursor-pointer hover:bg-slate-100" data-sort="id">ID ▼</th>
+                            <th class="p-2.5 w-36 cursor-pointer hover:bg-slate-100" data-sort="scan_time">掃描時間</th>
+                            <th class="p-2.5 w-20 text-center cursor-pointer hover:bg-slate-100" data-sort="status">狀態</th>
+                            <th class="p-2.5 cursor-pointer hover:bg-slate-100" data-sort="qr_content">解碼內容 / 網址</th>
+                            <th class="p-2.5 w-28 text-center cursor-pointer hover:bg-slate-100" data-sort="decode_stage">階段 / 原因</th>
+                            <th class="p-2.5 w-48 cursor-pointer hover:bg-slate-100" data-sort="ai_summary">AI 內容概要</th>
+                        </tr>
+                    </thead>
+                    <tbody id="records-tbody" class="divide-y divide-slate-100">
+                        <!-- 動態插入資料列 -->
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- 右側：影像預覽與 AI 分析面板 -->
+        <aside class="w-full lg:w-96 bg-white rounded-lg shadow border border-slate-200 flex flex-col overflow-y-auto shrink-0">
+            <div class="bg-slate-50 border-b border-slate-200 px-4 py-2.5 font-bold text-sm text-slate-700">
+                🖼️ 對應影像與 AI 內容概要
+            </div>
+
+            <div class="p-4 flex flex-col gap-3 flex-1">
+                <!-- 圖片預覽區 -->
+                <div class="bg-slate-900 rounded-lg h-56 flex items-center justify-center overflow-hidden border border-slate-700 relative">
+                    <img id="preview-img" class="max-h-full max-w-full object-contain hidden" alt="QR Code 影像">
+                    <span id="preview-placeholder" class="text-slate-400 text-xs">請在左側點選一筆資料</span>
+                </div>
+
+                <!-- 詳細資訊框 -->
+                <textarea id="detail-text" rows="3" readonly class="w-full bg-slate-50 border border-slate-200 rounded p-2 text-xs font-mono text-slate-800 focus:outline-none resize-none" placeholder="詳細掃描資訊..."></textarea>
+
+                <!-- AI 摘要區 -->
+                <div class="flex flex-col gap-1 flex-1">
+                    <label class="text-xs font-bold text-slate-700">🤖 Gemini AI 內容概要：</label>
+                    <textarea id="summary-text" rows="5" readonly class="w-full flex-1 bg-amber-50/70 border border-amber-200 rounded p-2.5 text-xs text-slate-800 leading-relaxed focus:outline-none resize-none" placeholder="尚未生成 AI 概要（有解碼內容即可點擊下方按鈕生成）"></textarea>
+                </div>
+
+                <!-- AI 與語音按鈕 -->
+                <div class="grid grid-cols-2 gap-2">
+                    <button id="btn-ai-summary" disabled class="bg-purple-600 hover:bg-purple-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-xs py-2 rounded transition cursor-pointer">
+                        ✨ 生成 AI 概要
+                    </button>
+                    <button id="btn-tts" disabled class="bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-xs py-2 rounded transition cursor-pointer">
+                        🔊 朗讀概要
+                    </button>
+                </div>
+
+                <!-- 複製與下載圖片按鈕 -->
+                <div class="grid grid-cols-2 gap-2">
+                    <button id="btn-copy-content" disabled class="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-xs py-2 rounded transition cursor-pointer">
+                        📋 複製內容
+                    </button>
+                    <button id="btn-download-img" disabled class="bg-slate-600 hover:bg-slate-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-bold text-xs py-2 rounded transition cursor-pointer">
+                        💾 下載原圖
+                    </button>
+                </div>
+            </div>
+        </aside>
+    </main>
+
+    <!-- API Key 設定彈窗 -->
+    <div id="api-modal" class="fixed inset-0 bg-black/60 hidden items-center justify-center z-50 p-4">
+        <div class="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+            <h2 class="text-base font-bold text-slate-800">🔑 設定 Gemini API Key</h2>
+            <p class="text-xs text-slate-600 leading-relaxed">
+                因為網頁託管於靜態空間，您的 API Key 僅會儲存在<strong>您目前瀏覽器的 LocalStorage</strong> 中，不會上傳至任何伺服器或 GitHub。
+            </p>
+            <input id="input-gemini-key" type="password" placeholder="請貼上 AIzaSy 開頭的 Gemini API Key" class="border border-slate-300 rounded px-3 py-2 text-xs font-mono focus:outline-none focus:border-purple-500">
+            <div class="flex justify-end gap-2 text-xs">
+                <button id="btn-close-modal" class="px-4 py-2 rounded bg-slate-200 hover:bg-slate-300 font-bold text-slate-700 cursor-pointer">取消</button>
+                <button id="btn-save-key" class="px-4 py-2 rounded bg-purple-600 hover:bg-purple-700 font-bold text-white cursor-pointer">儲存金鑰</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
