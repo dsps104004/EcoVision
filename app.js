@@ -116,6 +116,10 @@ class QRDecoderEngine {
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     }
 
+    static yieldThread() {
+        return new Promise(resolve => setTimeout(resolve, 15));
+    }
+
     static async decodeBytes(uint8Array) {
         const scanTime = this.formatNow();
         if (!uint8Array || uint8Array.length === 0) {
@@ -136,51 +140,62 @@ class QRDecoderEngine {
             return false;
         }
 
-        // 第 1 關：原圖直解
-        const canvas1 = document.createElement("canvas");
-        canvas1.width = img.width;
-        canvas1.height = img.height;
-        const ctx1 = canvas1.getContext("2d");
-        ctx1.drawImage(img, 0, 0);
-        let imgData = ctx1.getImageData(0, 0, canvas1.width, canvas1.height);
-        let code = jsQR(imgData.data, imgData.width, imgData.height);
-        if (code && code.data) {
-            await this.saveSuccess(scanTime, code.data, "原圖", blob);
-            return true;
-        }
+        try {
+            // 第 1 關：原圖直解
+            const canvas1 = document.createElement("canvas");
+            canvas1.width = img.width;
+            canvas1.height = img.height;
+            const ctx1 = canvas1.getContext("2d");
+            ctx1.drawImage(img, 0, 0);
+            let imgData = ctx1.getImageData(0, 0, canvas1.width, canvas1.height);
+            let code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: "dontInvert" });
+            if (code && code.data) {
+                await this.saveSuccess(scanTime, code.data, "原圖", blob);
+                return true;
+            }
 
-        // 第 2 關：3倍放大 + 卷積銳化濾波 (Unsharp Mask 替代)
-        const scale = 3;
-        const canvas2 = document.createElement("canvas");
-        canvas2.width = img.width * scale;
-        canvas2.height = img.height * scale;
-        const ctx2 = canvas2.getContext("2d");
-        ctx2.imageSmoothingEnabled = true;
-        ctx2.imageSmoothingQuality = "high";
-        ctx2.drawImage(img, 0, 0, canvas2.width, canvas2.height);
+            await this.yieldThread();
 
-        let enlargedData = ctx2.getImageData(0, 0, canvas2.width, canvas2.height);
-        let sharpened = this.applySharpen(enlargedData);
-        code = jsQR(sharpened.data, sharpened.width, sharpened.height);
-        if (code && code.data) {
-            await this.saveSuccess(scanTime, code.data, "3倍放大+銳化", blob);
-            return true;
-        }
+            // 第 2 關：適度放大（限制最大邊不超過 960px 避免瀏覽器卡頓）+ 銳化
+            const maxDim = Math.max(img.width, img.height);
+            const scale = maxDim < 400 ? 2.5 : (maxDim < 600 ? 1.8 : 1.0);
+            const canvas2 = document.createElement("canvas");
+            canvas2.width = Math.round(img.width * scale);
+            canvas2.height = Math.round(img.height * scale);
+            const ctx2 = canvas2.getContext("2d");
+            ctx2.imageSmoothingEnabled = true;
+            ctx2.imageSmoothingQuality = "high";
+            ctx2.drawImage(img, 0, 0, canvas2.width, canvas2.height);
 
-        // 第 3 關：Otsu 大津法全域自動二值化
-        let otsuData = this.applyOtsuThreshold(sharpened);
-        code = jsQR(otsuData.data, otsuData.width, otsuData.height);
-        if (code && code.data) {
-            await this.saveSuccess(scanTime, code.data, "Otsu二值化", blob);
-            return true;
-        }
+            let enlargedData = ctx2.getImageData(0, 0, canvas2.width, canvas2.height);
+            let sharpened = this.applySharpen(enlargedData);
+            code = jsQR(sharpened.data, sharpened.width, sharpened.height, { inversionAttempts: "dontInvert" });
+            if (code && code.data) {
+                await this.saveSuccess(scanTime, code.data, "放大+銳化", blob);
+                return true;
+            }
 
-        // 第 4 關：自適應局部二值化 (積分圖快速演算法)
-        let adaptiveData = this.applyAdaptiveThreshold(sharpened, 41, 5);
-        code = jsQR(adaptiveData.data, adaptiveData.width, adaptiveData.height);
-        if (code && code.data) {
-            await this.saveSuccess(scanTime, code.data, "自適應二值化", blob);
-            return true;
+            await this.yieldThread();
+
+            // 第 3 關：Otsu 大津法全域自動二值化
+            let otsuData = this.applyOtsuThreshold(sharpened);
+            code = jsQR(otsuData.data, otsuData.width, otsuData.height, { inversionAttempts: "dontInvert" });
+            if (code && code.data) {
+                await this.saveSuccess(scanTime, code.data, "Otsu二值化", blob);
+                return true;
+            }
+
+            await this.yieldThread();
+
+            // 第 4 關：自適應局部二值化
+            let adaptiveData = this.applyAdaptiveThreshold(sharpened, 31, 5);
+            code = jsQR(adaptiveData.data, adaptiveData.width, adaptiveData.height, { inversionAttempts: "dontInvert" });
+            if (code && code.data) {
+                await this.saveSuccess(scanTime, code.data, "自適應二值化", blob);
+                return true;
+            }
+        } catch (err) {
+            console.error("解碼過程發生例外:", err);
         }
 
         await db.addRecord({
@@ -189,6 +204,7 @@ class QRDecoderEngine {
         });
         return false;
     }
+
 
     static async saveSuccess(scanTime, content, stage, blob) {
         await db.addRecord({
